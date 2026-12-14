@@ -4,6 +4,7 @@ import {
   Cable,
   Download,
   FileSpreadsheet,
+  FileText,
   FolderOpen,
   Lightbulb,
   Loader2,
@@ -15,10 +16,11 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import type { PartCategory } from '../types';
-import type { RabReport, SavedProject } from '../lib/useProjectStorage';
+import type { ProjectSummary, RabReport } from '../lib/useProjectStorage';
 import { supabase } from '../lib/supabase';
 import { isHiddenSettingComponentId } from '../lib/biayaUmumSetting';
 import { downloadRabReportExcel } from '../lib/reportExcel';
+import { downloadRabReportPdf } from '../lib/reportPdf';
 import { CATEGORIES } from './ComponentsManager';
 
 const RECENT_LIMIT = 6;
@@ -90,10 +92,10 @@ function SectionHeader({ label, open, onViewAll }: { label: string; open: boolea
 /* ----------------------------- Proyek Saya ----------------------------- */
 
 interface ProjectsFlyoutProps extends FlyoutHoverProps {
-  projects: SavedProject[];
+  projects: ProjectSummary[];
   activeProjectId: string | null;
   onNew: () => void;
-  onOpen: (project: SavedProject) => void;
+  onOpen: (project: ProjectSummary) => void;
   onViewAll: () => void;
 }
 
@@ -116,7 +118,7 @@ export function ProjectsFlyout({ projects, activeProjectId, onNew, onOpen, onVie
       ) : (
         <ul>
           {recent.map((saved) => {
-            const client = saved.project_data?.project?.client?.trim();
+            const client = saved.client?.trim();
             return (
               <li key={saved.id}>
                 <button
@@ -127,7 +129,7 @@ export function ProjectsFlyout({ projects, activeProjectId, onNew, onOpen, onVie
                 >
                   <FolderOpen />
                   <span>
-                    <b>{saved.name || saved.project_data?.project?.name || 'Proyek tanpa nama'}</b>
+                    <b>{saved.name || 'Proyek tanpa nama'}</b>
                     <small>
                       {client ? `${client} · ` : ''}
                       {relativeTime(saved.updated_at)}
@@ -234,17 +236,19 @@ interface ReportsFlyoutProps extends FlyoutHoverProps {
   onViewAll: () => void;
 }
 
-/** Panel Laporan: laporan RAB yang terakhir disimpan beserta nilainya dan tombol unduh Excel. */
+/** Panel Laporan: laporan RAB yang terakhir disimpan beserta nilainya dan tombol unduh Excel/PDF. */
 export function ReportsFlyout({ userId, onOpenReport, onViewAll, ...hover }: ReportsFlyoutProps) {
   const [reports, setReports] = useState<ReportSummary[] | null>(null);
   const [total, setTotal] = useState<number | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [downloadingKind, setDownloadingKind] = useState<'excel' | 'pdf' | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
 
-  /** Ambil data laporan lengkap lalu buat Excel dengan fungsi yang sama seperti halaman Laporan. */
-  const handleDownload = async (reportId: string) => {
+  /** Ambil data laporan lengkap lalu buat Excel/PDF dengan fungsi yang sama seperti halaman Laporan. */
+  const handleDownload = async (reportId: string, kind: 'excel' | 'pdf') => {
     if (downloadingId) return;
     setDownloadingId(reportId);
+    setDownloadingKind(kind);
     setDownloadError(null);
     try {
       const { data, error } = await supabase
@@ -254,11 +258,13 @@ export function ReportsFlyout({ userId, onOpenReport, onViewAll, ...hover }: Rep
         .eq('user_id', userId)
         .single();
       if (error || !data) throw new Error(error?.message ?? 'Laporan tidak ditemukan.');
-      await downloadRabReportExcel(data as RabReport);
+      if (kind === 'pdf') await downloadRabReportPdf(data as RabReport);
+      else await downloadRabReportExcel(data as RabReport);
     } catch (err) {
-      setDownloadError(err instanceof Error ? err.message : 'File Excel gagal dibuat.');
+      setDownloadError(err instanceof Error ? err.message : `File ${kind === 'pdf' ? 'PDF' : 'Excel'} gagal dibuat.`);
     } finally {
       setDownloadingId(null);
+      setDownloadingKind(null);
     }
   };
 
@@ -316,9 +322,20 @@ export function ReportsFlyout({ userId, onOpenReport, onViewAll, ...hover }: Rep
                 title="Unduh Excel"
                 aria-label={`Unduh Excel laporan ${report.project_name}`}
                 disabled={downloadingId !== null}
-                onClick={() => void handleDownload(report.id)}
+                onClick={() => void handleDownload(report.id, 'excel')}
               >
-                {downloadingId === report.id ? <Loader2 className="spin" /> : <Download />}
+                {downloadingId === report.id && downloadingKind === 'excel' ? <Loader2 className="spin" /> : <Download />}
+              </button>
+              <button
+                type="button"
+                tabIndex={tabIndex}
+                className="sidebar-flyout-action"
+                title="Unduh PDF"
+                aria-label={`Unduh PDF laporan ${report.project_name}`}
+                disabled={downloadingId !== null}
+                onClick={() => void handleDownload(report.id, 'pdf')}
+              >
+                {downloadingId === report.id && downloadingKind === 'pdf' ? <Loader2 className="spin" /> : <FileText />}
               </button>
             </li>
           ))}

@@ -57,6 +57,8 @@ export interface DetectionResult {
   confidence: number;
   bbox: { x: number; y: number; width: number; height: number };
   matchedComponentId?: string;
+  /** Nama model yang menemukan objek ini (deteksi multi-model). */
+  modelName?: string;
 }
 
 export type StepId = 'project' | 'components' | 'summary';

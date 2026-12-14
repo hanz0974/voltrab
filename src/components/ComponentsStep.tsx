@@ -16,6 +16,7 @@ import {
   Ruler,
   ZoomIn,
   ZoomOut,
+  Database,
 } from "lucide-react";
 import type {
   Floor,
@@ -28,6 +29,9 @@ import { CATEGORY_COLORS, formatRupiah, uid } from "../data";
 import { CategoryBadge } from "./CategoryBadge";
 import { Modal } from "./Modal";
 import { DetectionModal } from "./DetectionModal";
+import { getProjectImageBlob, useProjectImageSrc } from "../lib/projectImages";
+import { DatasetAnnotator } from "./DatasetAnnotator";
+import { createDatasetItem, detectionsToBoxes, type DatasetBox } from "../lib/dataset";
 import { CABLE_PART_SUFFIX, CableOverlay, CablePanel, useCableRouting } from "./CableRouting";
 import { supabase } from "../lib/supabase";
 import { getBiayaUmumKoef } from "../lib/biayaUmumSetting";
@@ -266,6 +270,14 @@ export function ComponentsStep({
     (r) => r.id === activeRoom?.roomId,
   );
 
+  // --- SIMPAN KE DATASET (training model milik user) ---
+  const [datasetDraft, setDatasetDraft] = useState<{ boxes: DatasetBox[]; skipped: number } | null>(null);
+  const [datasetNotice, setDatasetNotice] = useState<string | null>(null);
+  useEffect(() => {
+    setDatasetDraft(null);
+    setDatasetNotice(null);
+  }, [currentRoom?.id]);
+
   const addPart = (component: ComponentSpec, qty: number) => {
     if (!activeRoom || !currentRoom) return;
     const part: PartItem = {
@@ -368,7 +380,8 @@ export function ComponentsStep({
 
   const roomTotal =
     currentRoom?.parts.reduce((s, p) => s + p.quantity * p.price, 0) ?? 0;
-  const detectionImage = currentRoom?.detectionImage;
+  // Gambar denah bisa berupa base64 lama atau referensi Storage; ubah ke alamat yang bisa ditampilkan
+  const { src: detectionImage, status: detectionImageStatus } = useProjectImageSrc(currentRoom?.detectionImage);
   const detectionResults = currentRoom?.detections ?? [];
 
   // --- JALUR KABEL PADA GAMBAR DENAH RUANGAN (detail di CableRouting.tsx) ---
@@ -889,6 +902,11 @@ export function ComponentsStep({
                           <div className="text-xs text-slate-500">
                             Bounding box ditampilkan pada gambar.
                           </div>
+                          {datasetNotice && (
+                            <div className="mt-1 text-xs font-medium text-emerald-700" role="status">
+                              {datasetNotice}
+                            </div>
+                          )}
                         </div>
                         {detectionImage && (
                           <div className="flex items-center gap-2">
@@ -937,6 +955,18 @@ export function ComponentsStep({
                                 {cableOpen ? "Tutup Jalur Kabel" : "Jalur Kabel"}
                               </button>
                             )}
+                            <button
+                              type="button"
+                              title="Koreksi kotak lalu simpan sebagai data training model milikmu"
+                              onClick={() => {
+                                setDatasetNotice(null);
+                                setDatasetDraft(detectionsToBoxes(detectionResults));
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm font-medium text-emerald-700 transition-colors hover:bg-emerald-100"
+                            >
+                              <Database className="h-4 w-4" />
+                              Simpan ke Dataset
+                            </button>
                             <button
                               type="button"
                               className="rounded-full border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-medium text-rose-700 transition-colors hover:bg-rose-100"
@@ -994,15 +1024,45 @@ export function ComponentsStep({
                           />
                         ) : (
                           <div className="flex min-h-[220px] flex-col items-center justify-center gap-3 rounded-2xl border border-dashed border-slate-200 bg-white p-8 text-slate-400">
-                            <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-slate-100 text-slate-500">
-                              <ImageIcon className="h-8 w-8" />
-                            </div>
-                            <div className="text-center text-sm font-medium text-slate-600">
-                              Belum ada gambar denah yang diunggah.
-                            </div>
-                            <div className="text-center text-xs text-slate-500">
-                              Klik tombol Unggah Denah untuk menambahkan gambar.
-                            </div>
+                            {detectionImageStatus === "loading" ? (
+                              <>
+                                <Loader2 className="h-8 w-8 animate-spin text-sky-500" />
+                                <div className="text-center text-sm font-medium text-slate-600">
+                                  Memuat gambar denah...
+                                </div>
+                              </>
+                            ) : detectionImageStatus === "error" ? (
+                              <>
+                                <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-rose-50 text-rose-500">
+                                  <ImageIcon className="h-8 w-8" />
+                                </div>
+                                <div className="text-center text-sm font-medium text-slate-600">
+                                  Gambar denah gagal dimuat.
+                                </div>
+                                <div className="text-center text-xs text-slate-500">
+                                  Periksa koneksi lalu buka ulang ruangan ini, atau hapus gambar dan unggah ulang.
+                                </div>
+                                <button
+                                  type="button"
+                                  className="rounded-full border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-100"
+                                  onClick={() => setConfirmDeleteImageOpen(true)}
+                                >
+                                  Hapus gambar
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-slate-100 text-slate-500">
+                                  <ImageIcon className="h-8 w-8" />
+                                </div>
+                                <div className="text-center text-sm font-medium text-slate-600">
+                                  Belum ada gambar denah yang diunggah.
+                                </div>
+                                <div className="text-center text-xs text-slate-500">
+                                  Klik tombol Unggah Denah untuk menambahkan gambar.
+                                </div>
+                              </>
+                            )}
                           </div>
                         )}
                         {detectionResults.map((d, idx) => (
@@ -1321,6 +1381,33 @@ export function ComponentsStep({
         }}
         catalogComponents={catalogComponents}
         catalogLoading={catalogLoading}
+      />
+
+      <DatasetAnnotator
+        open={datasetDraft !== null}
+        onClose={() => setDatasetDraft(null)}
+        title="Simpan ke Dataset"
+        subtitle="Perbaiki kotak hasil deteksi sampai semua simbol tertandai dengan benar."
+        imageSrc={detectionImage}
+        imageError={detectionImageStatus === "error" ? "Gambar denah gagal dimuat." : null}
+        initialBoxes={datasetDraft?.boxes ?? []}
+        skippedCount={datasetDraft?.skipped ?? 0}
+        onSave={async ({ boxes, width, height }) => {
+          const source = currentRoom?.detectionImage;
+          const image = source ? await getProjectImageBlob(source) : null;
+          if (!image) throw new Error("Gambar denah tidak bisa diambil. Periksa koneksi lalu coba lagi.");
+          await createDatasetItem({
+            image,
+            width,
+            height,
+            boxes,
+            projectName,
+            floorName: currentFloor?.name,
+            roomName: currentRoom?.name,
+          });
+          setDatasetDraft(null);
+          setDatasetNotice(`Tersimpan ke dataset (${boxes.length} kotak). Kelola di menu Dataset.`);
+        }}
       />
 
       <DetectionModal

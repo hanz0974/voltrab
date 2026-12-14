@@ -7,17 +7,19 @@ import {
   RefreshCw,
   AlertCircle,
   PencilIcon,
-  Send,
-  MessageSquareWarning,
   ChevronDown,
   Search,
+  Database,
   Undo2,
-  Trash2,
 } from "lucide-react";
 import type { DetectionResult, PartItem, ComponentSpec, PartCategory } from "../types";
 import { formatRupiah, uid } from "../data";
-import { apiDetectImage, ApiError } from "../lib/api";
+import { apiDetectImage } from "../lib/api";
 import { Modal } from "./Modal";
+import { ZoomPanView, type ZoomPanHandle } from "./ZoomPanView";
+import { DatasetAnnotator } from "./DatasetAnnotator";
+import { createDatasetItem, detectionsToBoxes, type DatasetBox } from "../lib/dataset";
+import { dataUrlToBlob } from "../lib/projectImages";
 import { supabase } from "../lib/supabase"; // SESUAIKAN PATH INI
 
 interface DetectionModalProps {
@@ -30,12 +32,6 @@ interface DetectionModalProps {
   roomName: string;
   catalogComponents: ComponentSpec[];
   catalogLoading: boolean;
-}
-
-interface TrainingAnnotation {
-  id: string;
-  label: string;
-  bbox: { x: number; y: number; width: number; height: number };
 }
 
 const MODEL_CLASS_TO_CATEGORY: Record<string, PartCategory> = {
@@ -57,6 +53,75 @@ const inferDetectedCategory = (label: string): PartCategory => {
   return "Lainnya";
 };
 
+// Kata kunci untuk memilih komponen katalog bawaan berdasarkan kelas model.
+// `required`: semua kata harus ada pada nama komponen; `prefer`: menambah skor;
+// `avoid`: mengurangi skor (varian khusus yang jarang dipakai sebagai pilihan umum).
+const DEFAULT_COMPONENT_RULES: Record<string, { required: string[]; prefer: string[]; avoid: string[] }> = {
+  "saklar tunggal": { required: ["saklar", "tunggal"], prefer: ["pemasang", "unit"], avoid: [] },
+  "saklar ganda": { required: ["saklar", "ganda"], prefer: ["pemasang", "unit"], avoid: [] },
+  "stop kontak": {
+    required: ["stop kontak"],
+    prefer: ["titik", "instalasi", "pemasang"],
+    avoid: ["lsoh", "ac", "dryer", "("],
+  },
+  "titik lampu": {
+    required: ["lampu"],
+    prefer: ["titik", "instalasi", "pemasang"],
+    avoid: ["lsoh", "sorot", "taman", "kawasan", "pju", "eksit", "high bay", "indicator", "battery"],
+  },
+};
+
+const LAST_COMPONENT_STORAGE_PREFIX = "voltrab:komponen-terakhir:";
+
+const readLastComponentId = (label: string): string | null => {
+  try {
+    return window.localStorage.getItem(LAST_COMPONENT_STORAGE_PREFIX + label.trim().toLowerCase());
+  } catch {
+    return null;
+  }
+};
+
+const rememberLastComponentId = (label: string, componentId: string) => {
+  try {
+    window.localStorage.setItem(LAST_COMPONENT_STORAGE_PREFIX + label.trim().toLowerCase(), componentId);
+  } catch {
+    // Penyimpanan peramban tidak tersedia; pilihan bawaan tetap memakai aturan kata kunci.
+  }
+};
+
+// Komponen bawaan untuk satu hasil deteksi: pilihan terakhir pengguna untuk kelas yang sama
+// (bila masih ada di katalog), atau komponen katalog yang paling cocok dengan nama kelas.
+const pickDefaultComponent = (
+  label: string,
+  category: PartCategory,
+  catalog: ComponentSpec[],
+): ComponentSpec | undefined => {
+  const normalizedLabel = label.trim().toLowerCase();
+  const lastId = readLastComponentId(normalizedLabel);
+  if (lastId) {
+    const remembered = catalog.find((component) => component.id === lastId);
+    if (remembered) return remembered;
+  }
+
+  const rule = DEFAULT_COMPONENT_RULES[normalizedLabel];
+  if (!rule) return undefined;
+
+  const scored = catalog
+    .filter((component) => component.category === category)
+    .map((component) => ({ component, name: component.name.toLowerCase() }))
+    .filter(({ name }) => rule.required.every((word) => name.includes(word)))
+    .map(({ component, name }) => ({
+      component,
+      score:
+        rule.prefer.filter((word) => name.includes(word)).length * 2 -
+        rule.avoid.filter((word) => name.includes(word)).length * 3,
+      length: name.length,
+    }))
+    .sort((a, b) => b.score - a.score || a.length - b.length);
+
+  return scored[0]?.component;
+};
+
 export function DetectionModal({
   open,
   onClose,
@@ -73,7 +138,12 @@ export function DetectionModal({
   >("upload");
   const [imagePreview, setImagePreview] = useState<string | null>(null);
   const [detections, setDetections] = useState<DetectionResult[]>([]);
+  // Model yang dipakai pada deteksi terakhir (model aktif milik user, atau model bawaan)
+  const [modelsUsed, setModelsUsed] = useState<string[]>([]);
+  const [modelWarnings, setModelWarnings] = useState<string[]>([]);
   const [detectionSearches, setDetectionSearches] = useState<Record<string, string>>({});
+  // Hasil deteksi yang komponennya sudah diubah atau dikosongkan pengguna tidak diisi otomatis lagi.
+  const userEditedDetectionIds = useRef<Set<string>>(new Set());
   const [activeDetectionSearchId, setActiveDetectionSearchId] = useState<string | null>(null);
   const [progress, setProgress] = useState(0);
   const [processingStep, setProcessingStep] = useState("");
@@ -81,22 +151,18 @@ export function DetectionModal({
   const [manualSearch, setManualSearch] = useState("");
   const [manualSelected, setManualSelected] = useState<string[]>([]);
   const [manualQuantities, setManualQuantities] = useState<Record<string, number>>({});
-  const [detectionValid, setDetectionValid] = useState<"yes" | "no" | null>(null);
-  const [reportComplaint, setReportComplaint] = useState("");
-  const [reportSending, setReportSending] = useState(false);
-  const [reportSent, setReportSent] = useState(false);
-  const [reportError, setReportError] = useState("");
-  const [autoReportSent, setAutoReportSent] = useState(false);
-  const [trainingAnnotations, setTrainingAnnotations] = useState<TrainingAnnotation[]>([]);
-  const [annotationLabel, setAnnotationLabel] = useState("");
-  const [annotationStart, setAnnotationStart] = useState<{ x: number; y: number } | null>(null);
-  const [annotationDraft, setAnnotationDraft] = useState<TrainingAnnotation["bbox"] | null>(null);
-  const [selectedAnnotationId, setSelectedAnnotationId] = useState<string | null>(null);
+  // Simpan gambar yang sedang dideteksi ke dataset training (juga bila tidak ada yang terdeteksi)
+  const [datasetDraft, setDatasetDraft] = useState<{ boxes: DatasetBox[]; skipped: number } | null>(null);
+  const [datasetNotice, setDatasetNotice] = useState<string | null>(null);
   // Sorotan hasil deteksi: kartu di daftar <-> kotak di gambar
   const [focusedDetectionId, setFocusedDetectionId] = useState<string | null>(null);
   const detectionBoxRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const zoomRef = useRef<ZoomPanHandle>(null);
+  // Riwayat komponen hasil deteksi yang dihapus, untuk dibatalkan dengan Ctrl+Z
+  const [removedDetections, setRemovedDetections] = useState<
+    { detection: DetectionResult; index: number; search?: string }[]
+  >([]);
   const detectionCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
-  const annotationImageRef = useRef<HTMLDivElement>(null);
 
   const fileRef = useRef<HTMLInputElement>(null);
   const dragRef = useRef<HTMLDivElement>(null);
@@ -108,7 +174,6 @@ export function DetectionModal({
 
   const selectedDetectionCount = detections.filter((detection) => detection.matchedComponentId).length;
   const allDetectionsSelected = detections.length > 0 && selectedDetectionCount === detections.length;
-  const reportReady = reportComplaint.trim().length >= 5 && trainingAnnotations.length > 0;
 
   const toggleManualSelected = (id: string) => {
     setManualSelected((prev) =>
@@ -135,179 +200,20 @@ export function DetectionModal({
       setManualSearch("");
       setManualSelected([]);
       setManualQuantities({});
-      setDetectionValid(null);
-      setReportComplaint("");
-      setReportSending(false);
-      setReportSent(false);
-      setReportError("");
-      setAutoReportSent(false);
-      setTrainingAnnotations([]);
-      setAnnotationLabel("");
-      setAnnotationStart(null);
-      setAnnotationDraft(null);
-      setSelectedAnnotationId(null);
+      setDatasetDraft(null);
+      setDatasetNotice(null);
     }
   }, [open]);
 
-  const getAnnotationPoint = (event: React.PointerEvent<HTMLDivElement>) => {
-    const rect = annotationImageRef.current?.getBoundingClientRect();
-    if (!rect) return null;
-    return {
-      x: Math.min(100, Math.max(0, ((event.clientX - rect.left) / rect.width) * 100)),
-      y: Math.min(100, Math.max(0, ((event.clientY - rect.top) / rect.height) * 100)),
-    };
-  };
+  const canSaveToDataset = Boolean(imagePreview && imagePreview !== "sample");
 
-  const buildAnnotationBox = (
-    start: { x: number; y: number },
-    end: { x: number; y: number },
-  ): TrainingAnnotation["bbox"] => ({
-    x: Math.min(start.x, end.x),
-    y: Math.min(start.y, end.y),
-    width: Math.abs(end.x - start.x),
-    height: Math.abs(end.y - start.y),
-  });
-
-  const startAnnotation = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (reportSent) return;
-    if (!annotationLabel.trim()) {
-      setReportError("Isi nama simbol terlebih dahulu sebelum menggambar bounding box.");
-      return;
-    }
-    const point = getAnnotationPoint(event);
-    if (!point) return;
-    event.currentTarget.setPointerCapture(event.pointerId);
-    setReportError("");
-    setAnnotationStart(point);
-    setAnnotationDraft({ x: point.x, y: point.y, width: 0, height: 0 });
-  };
-
-  const moveAnnotation = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (!annotationStart) return;
-    const point = getAnnotationPoint(event);
-    if (point) setAnnotationDraft(buildAnnotationBox(annotationStart, point));
-  };
-
-  const finishAnnotation = (event: React.PointerEvent<HTMLDivElement>) => {
-    if (!annotationStart) return;
-    const point = getAnnotationPoint(event);
-    const bbox = point ? buildAnnotationBox(annotationStart, point) : annotationDraft;
-    setAnnotationStart(null);
-    setAnnotationDraft(null);
-
-    if (!bbox || bbox.width < 1 || bbox.height < 1) {
-      setReportError("Bounding box terlalu kecil. Tarik kotak mengelilingi simbol yang terlewat.");
-      return;
-    }
-
-    const annotation = { id: uid(), label: annotationLabel.trim(), bbox };
-    setTrainingAnnotations((prev) => [...prev, annotation]);
-    setSelectedAnnotationId(annotation.id);
-  };
-
-  const removeAnnotation = (annotationId: string) => {
-    setTrainingAnnotations((prev) => prev.filter((item) => item.id !== annotationId));
-    setSelectedAnnotationId((current) => current === annotationId ? null : current);
-  };
-
-  const undoLastAnnotation = () => {
-    setTrainingAnnotations((prev) => prev.slice(0, -1));
-    setSelectedAnnotationId(null);
-  };
-
-  const resetAnnotations = () => {
-    setTrainingAnnotations([]);
-    setSelectedAnnotationId(null);
-    setAnnotationStart(null);
-    setAnnotationDraft(null);
-  };
-
-  const insertFeedbackReport = async (payload: Record<string, unknown>) => {
-    const { error } = await supabase.from("detection_feedback_reports").insert(payload);
-
-    // Compatibility fallback when new columns are not migrated yet.
-    if (error && /column .* does not exist/i.test(error.message)) {
-      const legacyPayload = {
-        user_id: payload.user_id,
-        reporter_email: payload.reporter_email,
-        project_name: payload.project_name,
-        floor_name: payload.floor_name,
-        room_name: payload.room_name,
-        complaint: payload.complaint,
-        detection_image: payload.detection_image,
-        detections: payload.detections,
-        status: payload.status,
-      };
-      const { error: legacyError } = await supabase
-        .from("detection_feedback_reports")
-        .insert(legacyPayload);
-      return legacyError;
-    }
-
-    return error;
-  };
-
-  const sendAutoErrorReport = async (params: {
-    errorType: string;
-    userMessage: string;
-    file?: File;
-    rawError?: unknown;
-    detectionsPayload?: DetectionResult[];
-    image?: string | null;
-  }) => {
+  const imageToBlob = async (src: string): Promise<Blob | null> => {
+    if (src.startsWith("data:")) return dataUrlToBlob(src);
     try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-
-      const user = session?.user;
-      if (!user) return;
-
-      const rawErrorMessage =
-        params.rawError instanceof Error
-          ? params.rawError.message
-          : typeof params.rawError === "string"
-            ? params.rawError
-            : null;
-
-      const systemReport = {
-        source: "system",
-        trigger: "detection_error",
-        error_type: params.errorType,
-        user_message: params.userMessage,
-        raw_error: rawErrorMessage,
-        stage,
-        processing_step: processingStep,
-        project_name: projectName || "Project Tanpa Nama",
-        floor_name: floorName || null,
-        room_name: roomName || null,
-        file_name: params.file?.name ?? null,
-        file_size: params.file?.size ?? null,
-        file_type: params.file?.type ?? null,
-        detection_count: (params.detectionsPayload ?? []).length,
-        created_at: new Date().toISOString(),
-      };
-
-      const error = await insertFeedbackReport({
-        user_id: user.id,
-        reporter_email: user.email ?? null,
-        project_name: projectName || "Project Tanpa Nama",
-        floor_name: floorName || null,
-        room_name: roomName || null,
-        complaint: `[AUTO] ${params.userMessage}`,
-        detection_image: params.image ?? imagePreview ?? null,
-        detections: params.detectionsPayload ?? [],
-        status: "open",
-        report_source: "system",
-        error_type: params.errorType,
-        system_report: systemReport,
-      });
-
-      if (!error) {
-        setAutoReportSent(true);
-      }
+      const res = await fetch(src);
+      return res.ok ? await res.blob() : null;
     } catch {
-      // Do not block user flow if report delivery fails.
+      return null;
     }
   };
 
@@ -342,46 +248,49 @@ export function DetectionModal({
         setStage("error");
         const message = "Sesi login tidak ditemukan. Silakan login ulang.";
         setErrorMsg(message);
-        await sendAutoErrorReport({
-          errorType: "missing_session_token",
-          userMessage: message,
-          file,
-          image: previewImage ?? imagePreview,
-        });
         return;
       }
       const result = await apiDetectImage(file, token);
       clearInterval(progressInterval);
+      setModelsUsed((result.models_used ?? []).map((model) => model.name));
+      setModelWarnings(result.warnings ?? []);
       setProgress(100);
       setProcessingStep("Finalisasi hasil deteksi...");
 
-      const results: DetectionResult[] = result.detections.map((d) => ({
-        id: uid(),
-        label: d.label,
-        detectedCategory: inferDetectedCategory(d.label),
-        confidence: d.confidence,
-        bbox: d.bbox,
-        matchedComponentId: undefined,
-      }));
-      setDetectionSearches({});
+      const results: DetectionResult[] = result.detections.map((d) => {
+        const detectedCategory = inferDetectedCategory(d.label);
+        const defaultComponent = pickDefaultComponent(d.label, detectedCategory, catalogComponents);
+        return {
+          id: uid(),
+          label: d.label,
+          detectedCategory,
+          confidence: d.confidence,
+          bbox: d.bbox,
+          matchedComponentId: defaultComponent?.id,
+          modelName: d.model_name ?? undefined,
+        };
+      });
+      userEditedDetectionIds.current = new Set();
+      setDetectionSearches(
+        Object.fromEntries(
+          results.flatMap((detection) => {
+            const component = catalogComponents.find((c) => c.id === detection.matchedComponentId);
+            return component ? [[detection.id, component.name]] : [];
+          }),
+        ),
+      );
       setActiveDetectionSearchId(null);
 
       if (results.length === 0) {
         setDetections([]);
-        const message =
-          "Tidak ada objek terdeteksi. Tandai simbol yang terlewat agar dapat direview sebagai data training.";
-        setErrorMsg(message);
-        setDetectionValid("no");
+        setErrorMsg("Tidak ada objek terdeteksi. Coba gambar lain, deteksi ulang, atau isi komponen lewat Input Manual.");
         const finalImage = result.image_url || previewImage || imagePreview || "";
         if (finalImage) setImagePreview(finalImage);
+        // Gambar tetap disimpan ke ruangan walau tidak ada simbol terdeteksi,
+        // supaya bisa dilihat lagi dan disimpan ke dataset.
+        if (finalImage && finalImage !== "sample") onComplete(finalImage, []);
+        setDatasetNotice(null);
         setStage("done");
-        await sendAutoErrorReport({
-          errorType: "empty_detection_result",
-          userMessage: message,
-          file,
-          detectionsPayload: results,
-          image: result.image_url || previewImage || imagePreview,
-        });
         return;
       }
 
@@ -391,6 +300,7 @@ export function DetectionModal({
       }
       setDetections(results);
       setFocusedDetectionId(null);
+      setDatasetNotice(null);
       setStage("done");
       onComplete(finalImage, results);
     } catch (error) {
@@ -404,21 +314,6 @@ export function DetectionModal({
       setErrorMsg(message);
       setDetections([]);
       setStage("error");
-      // Error 4xx berasal dari input atau sesi pengguna (mis. berkas bukan gambar),
-      // bukan kegagalan deteksi, sehingga tidak dilaporkan ke admin.
-      const isClientError =
-        error instanceof ApiError && error.status >= 400 && error.status < 500;
-      if (isClientError) {
-        setAutoReportSent(false);
-        return;
-      }
-      await sendAutoErrorReport({
-        errorType: "detection_runtime_error",
-        userMessage: message,
-        rawError: error,
-        file,
-        image: previewImage ?? imagePreview,
-      });
     }
   };
 
@@ -438,7 +333,6 @@ export function DetectionModal({
     // Tolak berkas non-gambar sebelum dibaca dan dikirim ke server. Ini kesalahan
     // input pengguna, bukan kegagalan model, jadi tidak dicatat sebagai laporan.
     if (!isSupportedImageFile(file)) {
-      setAutoReportSent(false);
       setDetections([]);
       setErrorMsg(UNSUPPORTED_FILE_MESSAGE);
       setStage("error");
@@ -454,12 +348,6 @@ export function DetectionModal({
       const message = "Gagal membaca file gambar sebelum deteksi.";
       setStage("error");
       setErrorMsg(message);
-      void sendAutoErrorReport({
-        errorType: "file_read_error",
-        userMessage: message,
-        file,
-        rawError: "FileReader onerror",
-      });
     };
     reader.readAsDataURL(file);
   };
@@ -469,67 +357,31 @@ export function DetectionModal({
     setErrorMsg("");
   };
 
-  const handleSendReport = async () => {
-    if (detectionValid !== "no") return;
-
-    const complaint = reportComplaint.trim();
-    if (complaint.length < 5) {
-      setReportError("Mohon isi keluhan minimal 5 karakter.");
-      return;
+  // Bila katalog baru selesai dimuat setelah deteksi, isi komponen bawaan yang belum terpilih.
+  useEffect(() => {
+    if (catalogComponents.length === 0) return;
+    const filled: Record<string, ComponentSpec> = {};
+    for (const detection of detections) {
+      if (detection.matchedComponentId || userEditedDetectionIds.current.has(detection.id)) continue;
+      const component = pickDefaultComponent(
+        detection.label,
+        detection.detectedCategory ?? inferDetectedCategory(detection.label),
+        catalogComponents,
+      );
+      if (component) filled[detection.id] = component;
     }
-
-    if (trainingAnnotations.length === 0) {
-      setReportError("Gambar minimal satu bounding box pada simbol yang tidak terdeteksi.");
-      return;
-    }
-
-    setReportSending(true);
-    setReportError("");
-
-    try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-
-      const user = session?.user;
-      if (!user) {
-        setReportError("Sesi login tidak ditemukan. Silakan login ulang.");
-        return;
-      }
-
-      const error = await insertFeedbackReport({
-        user_id: user.id,
-        reporter_email: user.email ?? null,
-        project_name: projectName || "Project Tanpa Nama",
-        floor_name: floorName || null,
-        room_name: roomName || null,
-        complaint,
-        detection_image: imagePreview || null,
-        detections: detections,
-        status: "open",
-        report_source: "user",
-        error_type: null,
-        system_report: {
-          source: "user",
-          trigger: "manual_feedback",
-          created_at: new Date().toISOString(),
-          stage,
-          processing_step: processingStep,
-          annotation_format: "normalized_percent_xywh_top_left",
-          training_annotations: trainingAnnotations,
-        },
-      });
-
-      if (error) {
-        setReportError(error.message || "Gagal mengirim report ke admin.");
-        return;
-      }
-
-      setReportSent(true);
-    } finally {
-      setReportSending(false);
-    }
-  };
+    if (Object.keys(filled).length === 0) return;
+    setDetections((prev) =>
+      prev.map((detection) =>
+        filled[detection.id] ? { ...detection, matchedComponentId: filled[detection.id].id } : detection,
+      ),
+    );
+    setDetectionSearches((current) => {
+      const next = { ...current };
+      for (const [id, component] of Object.entries(filled)) next[id] = component.name;
+      return next;
+    });
+  }, [catalogComponents, detections]);
 
   const updateDetection = (id: string, patch: Partial<DetectionResult>) => {
     setDetections((prev) =>
@@ -539,11 +391,27 @@ export function DetectionModal({
 
   const focusDetection = (id: string, scrollTarget: "box" | "card") => {
     setFocusedDetectionId(id);
+    if (scrollTarget === "box") {
+      // Gambar yang sedang di-zoom digeser agar kotak berada di tengah
+      const detection = detections.find((d) => d.id === id);
+      if (detection) zoomRef.current?.focusArea(detection.bbox);
+    }
     const el = scrollTarget === "box" ? detectionBoxRefs.current[id] : detectionCardRefs.current[id];
-    el?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" });
+    // Untuk kotak di gambar, tunggu pergeseran zoom selesai dulu
+    window.setTimeout(
+      () => el?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" }),
+      scrollTarget === "box" ? 120 : 0,
+    );
   };
 
   const removeDetection = (id: string) => {
+    const index = detections.findIndex((d) => d.id === id);
+    if (index >= 0) {
+      setRemovedDetections((stack) => [
+        ...stack,
+        { detection: detections[index], index, search: detectionSearches[id] },
+      ]);
+    }
     setFocusedDetectionId((current) => (current === id ? null : current));
     setDetections((prev) => prev.filter((d) => d.id !== id));
     setDetectionSearches((current) => {
@@ -553,6 +421,46 @@ export function DetectionModal({
     });
     setActiveDetectionSearchId((current) => current === id ? null : current);
   };
+
+  /** Kembalikan komponen yang terakhir dihapus ke posisi semula. */
+  const undoRemoveDetection = () => {
+    const last = removedDetections[removedDetections.length - 1];
+    if (!last) return;
+    setRemovedDetections((stack) => stack.slice(0, -1));
+    setDetections((prev) => {
+      if (prev.some((d) => d.id === last.detection.id)) return prev;
+      const next = [...prev];
+      next.splice(Math.min(last.index, next.length), 0, last.detection);
+      return next;
+    });
+    if (last.search !== undefined) {
+      setDetectionSearches((current) => ({ ...current, [last.detection.id]: last.search as string }));
+    }
+    setFocusedDetectionId(last.detection.id);
+  };
+
+  // Ctrl+Z (Cmd+Z di Mac) membatalkan penghapusan komponen di hasil deteksi.
+  // Saat mengetik di kolom isian, Ctrl+Z tetap dipakai browser untuk teks.
+  const undoRemoveRef = useRef(undoRemoveDetection);
+  undoRemoveRef.current = undoRemoveDetection;
+  useEffect(() => {
+    if (!open || stage !== "done" || datasetDraft !== null) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey) return;
+      if (event.key.toLowerCase() !== "z") return;
+      const target = event.target as HTMLElement | null;
+      if (target && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
+      event.preventDefault();
+      undoRemoveRef.current();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, stage, datasetDraft]);
+
+  // Riwayat hapus hanya berlaku untuk hasil deteksi yang sedang ditampilkan
+  useEffect(() => {
+    if (stage !== "done") setRemovedDetections([]);
+  }, [stage]);
 
   const buildDetectedParts = (): PartItem[] => {
     const grouped = new Map<
@@ -616,6 +524,7 @@ export function DetectionModal({
       : "Unggah gambar denah, deteksi otomatis dengan YOLOv8 via FastAPI.";
 
   return (
+    <>
     <Modal
       open={open}
       onClose={onClose}
@@ -727,11 +636,6 @@ export function DetectionModal({
             <p className="mt-2 text-xs text-slate-400">
               Jika gambar tidak bisa dideteksi, Anda dapat memasukkan komponen secara manual.
             </p>
-            {autoReportSent && (
-              <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-700">
-                Laporan error deteksi otomatis sudah dikirim ke admin.
-              </p>
-            )}
             <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:justify-center">
               <button
                 className="btn-primary"
@@ -890,13 +794,12 @@ export function DetectionModal({
                   </h4>
                 </div>
               </div>
-              <div
-                className="relative overflow-hidden rounded-xl border border-slate-200 bg-slate-900 select-none"
-                style={{ width: '100%' }}
-                onClick={(event) => {
-                  // Klik area kosong gambar menghapus sorotan
-                  if (event.target === event.currentTarget) setFocusedDetectionId(null);
-                }}
+              <ZoomPanView
+                ref={zoomRef}
+                className="rounded-xl border border-slate-200 bg-slate-900"
+                resetKey={imagePreview}
+                // Klik area kosong gambar menghapus sorotan
+                onBackgroundClick={() => setFocusedDetectionId(null)}
               >
                 {imagePreview && imagePreview !== "sample" ? (
                   <img
@@ -938,6 +841,8 @@ export function DetectionModal({
                         top: `${d.bbox.y}%`,
                         width: `${d.bbox.width}%`,
                         height: `${d.bbox.height}%`,
+                        // Garis kotak tetap tipis saat gambar di-zoom
+                        borderWidth: `calc(${isFocused ? 3 : 2}px / var(--zoom, 1))`,
                       }}
                     >
                       <span
@@ -946,13 +851,17 @@ export function DetectionModal({
                         } ${
                           isFocused ? "bg-amber-500" : "bg-brand-600"
                         }`}
+                        style={{
+                          transform: "scale(calc(1 / var(--zoom, 1)))",
+                          transformOrigin: d.bbox.y < 4 ? "left top" : "left bottom",
+                        }}
                       >
                         {idx + 1}
                       </span>
                     </div>
                   );
                 })}
-              </div>
+              </ZoomPanView>
             </div>
 
             {/* Detection list */}
@@ -969,6 +878,31 @@ export function DetectionModal({
                   Deteksi Ulang
                 </button>
               </div>
+              {modelsUsed.length > 1 && (
+                <p className="mb-2 text-xs text-slate-500" title={modelsUsed.join(", ")}>
+                  Dideteksi dengan {modelsUsed.length} model: {modelsUsed.join(", ")}
+                </p>
+              )}
+              {modelWarnings.map((warning) => (
+                <p key={warning} className="mb-2 rounded-lg bg-amber-50 px-2 py-1 text-xs text-amber-800">{warning}</p>
+              ))}
+              {removedDetections.length > 0 && (
+                <div className="mb-2 flex items-center justify-between gap-2 rounded-lg bg-slate-100 px-2 py-1.5 text-xs text-slate-600" role="status">
+                  <span className="min-w-0 truncate">
+                    {removedDetections.length === 1
+                      ? `"${removedDetections[0].detection.label}" dihapus.`
+                      : `${removedDetections.length} komponen dihapus.`}
+                  </span>
+                  <button
+                    type="button"
+                    className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 font-semibold text-brand-700 hover:bg-white"
+                    onClick={undoRemoveDetection}
+                    title="Batalkan hapus (Ctrl+Z)"
+                  >
+                    <Undo2 className="h-3.5 w-3.5" /> Batalkan (Ctrl+Z)
+                  </button>
+                </div>
+              )}
               <div className="max-h-72 space-y-2 overflow-y-auto pr-1 md:min-h-0 md:max-h-none md:flex-1">
                 {detections.map((d, idx) => {
                   const detectedCategory = d.detectedCategory ?? inferDetectedCategory(d.label);
@@ -979,7 +913,10 @@ export function DetectionModal({
                   const categoryComponents = catalogComponents.filter(
                     (component) => component.category === detectedCategory,
                   );
-                  const normalizedSearch = searchKeyword.trim().toLowerCase();
+                  // Saat kotak masih berisi nama komponen terpilih, tampilkan semua pilihan
+                  // satu kategori agar pengguna bisa langsung menggantinya.
+                  const normalizedSearch =
+                    comp && searchKeyword === comp.name ? "" : searchKeyword.trim().toLowerCase();
                   const filteredComponents = normalizedSearch
                     ? catalogComponents.filter((component) =>
                         `${component.name} ${component.category} ${component.unit}`
@@ -1011,6 +948,7 @@ export function DetectionModal({
                             </div>
                             <div className="text-xs text-slate-500">
                               Class model: {d.label} · Conf: {(d.confidence * 100).toFixed(0)}%
+                              {modelsUsed.length > 1 && d.modelName ? ` · ${d.modelName}` : ""}
                             </div>
                           </div>
                         </div>
@@ -1045,6 +983,7 @@ export function DetectionModal({
                                   ...current,
                                   [d.id]: event.target.value,
                                 }));
+                                userEditedDetectionIds.current.add(d.id);
                                 if (d.matchedComponentId) {
                                   updateDetection(d.id, { matchedComponentId: undefined });
                                 }
@@ -1067,7 +1006,9 @@ export function DetectionModal({
                                   className="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-left hover:bg-brand-50"
                                   onMouseDown={(event) => event.preventDefault()}
                                   onClick={() => {
+                                    userEditedDetectionIds.current.add(d.id);
                                     updateDetection(d.id, { matchedComponentId: component.id });
+                                    rememberLastComponentId(d.label, component.id);
                                     setDetectionSearches((current) => ({ ...current, [d.id]: component.name }));
                                     setActiveDetectionSearchId(null);
                                   }}
@@ -1108,275 +1049,75 @@ export function DetectionModal({
             </div>
           </div>
 
-          <div className="space-y-4 rounded-xl border border-slate-200 bg-slate-50 p-4">
-            <div className="flex items-center gap-2 text-sm font-medium text-slate-700">
-              <MessageSquareWarning className="h-4 w-4" />
-              Apakah hasil deteksi sudah sesuai?
+          {datasetNotice && (
+            <div className="rounded-xl bg-emerald-50 px-4 py-2 text-sm text-emerald-700" role="status">
+              {datasetNotice}
             </div>
-            <div className="flex flex-wrap gap-2">
-              <button
-                type="button"
-                className={`rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-                  detectionValid === "yes"
-                    ? "bg-emerald-100 text-emerald-700"
-                    : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
-                }`}
-                onClick={() => {
-                  setDetectionValid("yes");
-                  setReportError("");
-                }}
-              >
-                Ya, sudah sesuai
-              </button>
-              <button
-                type="button"
-                className={`rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-                  detectionValid === "no"
-                    ? "bg-rose-100 text-rose-700"
-                    : "border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
-                }`}
-                onClick={() => {
-                  setDetectionValid("no");
-                  setReportSent(false);
-                }}
-              >
-                Tidak sesuai
-              </button>
-            </div>
+          )}
 
-            {detectionValid === "no" && (
-              <div className="space-y-3 rounded-xl border border-rose-200 bg-rose-50 p-3">
-                <div className="space-y-2 rounded-lg border border-amber-200 bg-amber-50 p-3">
-                  <div>
-                    <div className="text-sm font-semibold text-amber-900">
-                      Tandai simbol yang tidak terdeteksi
-                    </div>
-                    <p className="mt-1 text-xs text-amber-800">
-                      Isi nama simbol, lalu tekan dan tarik kotak mengelilingi simbol pada gambar.
-                    </p>
-                    <p className="mt-1 text-xs font-medium text-amber-900 sm:hidden">
-                      Di HP: gunakan satu jari untuk menggambar. Mulai scroll dari area di luar gambar.
-                    </p>
-                  </div>
-
-                  <input
-                    value={annotationLabel}
-                    onChange={(event) => setAnnotationLabel(event.target.value)}
-                    disabled={reportSent}
-                    aria-label="Nama simbol untuk bounding box"
-                    list="training-annotation-labels"
-                    placeholder="Nama simbol, contoh: MCB 1 Phase"
-                    className="w-full rounded-lg border border-amber-200 bg-white px-3 py-2 text-sm text-slate-700 outline-none focus:border-amber-400"
-                  />
-                  <datalist id="training-annotation-labels">
-                    {catalogComponents.map((component) => (
-                      <option key={component.id} value={component.name} />
-                    ))}
-                  </datalist>
-
-                  <div
-                    ref={annotationImageRef}
-                    onPointerDown={startAnnotation}
-                    onPointerMove={moveAnnotation}
-                    onPointerUp={finishAnnotation}
-                    onPointerCancel={() => {
-                      setAnnotationStart(null);
-                      setAnnotationDraft(null);
-                    }}
-                    aria-label="Area gambar untuk menggambar bounding box"
-                    className={`relative touch-none overflow-hidden rounded-lg border border-amber-300 bg-slate-900 select-none ${
-                      reportSent ? "cursor-default opacity-75" : "cursor-crosshair"
-                    }`}
-                  >
-                    {imagePreview && imagePreview !== "sample" ? (
-                      <img src={imagePreview} alt="Gambar anotasi" className="pointer-events-none block w-full" />
-                    ) : (
-                      <SampleSLD />
-                    )}
-
-                    {trainingAnnotations.map((annotation, index) => (
-                      <div
-                        key={annotation.id}
-                        className={`pointer-events-none absolute border-2 bg-amber-300/15 ${
-                          selectedAnnotationId === annotation.id
-                            ? "border-indigo-500 ring-2 ring-white/80"
-                            : "border-amber-400"
-                        }`}
-                        style={{
-                          left: `${annotation.bbox.x}%`,
-                          top: `${annotation.bbox.y}%`,
-                          width: `${annotation.bbox.width}%`,
-                          height: `${annotation.bbox.height}%`,
-                        }}
-                      >
-                        <span className="absolute left-0 top-0 max-w-full truncate bg-amber-500 px-1 py-0.5 text-[10px] font-semibold text-white">
-                          {index + 1}. {annotation.label}
-                        </span>
-                      </div>
-                    ))}
-
-                    {annotationDraft && (
-                      <div
-                        className="pointer-events-none absolute border-2 border-dashed border-white bg-amber-300/20"
-                        style={{
-                          left: `${annotationDraft.x}%`,
-                          top: `${annotationDraft.y}%`,
-                          width: `${annotationDraft.width}%`,
-                          height: `${annotationDraft.height}%`,
-                        }}
-                      />
-                    )}
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-amber-900" aria-live="polite">
-                      {trainingAnnotations.length} bounding box dibuat
-                    </span>
-                    {!reportSent && trainingAnnotations.length > 0 && (
-                      <div className="flex gap-2">
-                        <button
-                          type="button"
-                          onClick={undoLastAnnotation}
-                          className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-3 text-xs font-semibold text-amber-900 hover:bg-amber-100"
-                        >
-                          <Undo2 className="h-3.5 w-3.5" />
-                          Urungkan
-                        </button>
-                        <button
-                          type="button"
-                          onClick={resetAnnotations}
-                          className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-rose-200 bg-white px-3 text-xs font-semibold text-rose-700 hover:bg-rose-50"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                          Hapus semua
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {trainingAnnotations.length > 0 && (
-                    <div className="space-y-1">
-                      {trainingAnnotations.map((annotation, index) => (
-                        <div
-                          key={annotation.id}
-                          className={`flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-xs text-slate-700 ${
-                            selectedAnnotationId === annotation.id ? "bg-indigo-50 ring-1 ring-indigo-300" : "bg-white"
-                          }`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => setSelectedAnnotationId(annotation.id)}
-                            className="min-h-8 min-w-0 flex-1 truncate text-left"
-                            aria-label={`Sorot bounding box ${annotation.label}`}
-                          >
-                            {index + 1}. {annotation.label}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={reportSent}
-                            onClick={() => removeAnnotation(annotation.id)}
-                            className="flex min-h-9 min-w-9 shrink-0 items-center justify-center rounded text-rose-600 hover:bg-rose-50 disabled:opacity-40"
-                            aria-label={`Hapus bounding box ${annotation.label}`}
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                <label className="text-sm font-medium text-rose-700">
-                  Jelaskan keluhan deteksi
-                </label>
-                <textarea
-                  value={reportComplaint}
-                  onChange={(e) => setReportComplaint(e.target.value)}
-                  disabled={reportSent}
-                  rows={4}
-                  className="w-full rounded-lg border border-rose-200 bg-white px-3 py-2 text-sm text-slate-700 outline-none focus:border-rose-300"
-                    placeholder="Contoh: simbol MCB di sisi kanan tidak terbaca, label salah, atau ada komponen yang terlewat."
-                />
-
-                {!reportSent && (
-                  <div className="grid gap-1 text-xs sm:grid-cols-2" aria-live="polite">
-                    <span className={trainingAnnotations.length > 0 ? "text-emerald-700" : "text-rose-700"}>
-                      {trainingAnnotations.length > 0 ? "✓" : "○"} Minimal 1 bounding box
-                    </span>
-                    <span className={reportComplaint.trim().length >= 5 ? "text-emerald-700" : "text-rose-700"}>
-                      {reportComplaint.trim().length >= 5 ? "✓" : "○"} Keluhan minimal 5 karakter
-                    </span>
-                  </div>
-                )}
-
-                {reportError && (
-                  <div className="rounded-lg border border-rose-200 bg-white px-3 py-2 text-xs text-rose-700">
-                    {reportError}
-                  </div>
-                )}
-
-                {reportSent ? (
-                  <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-700">
-                    Report berhasil dikirim ke admin beserta gambar dan {trainingAnnotations.length} bounding box.
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={() => {
-                      void handleSendReport();
-                    }}
-                    disabled={reportSending || !reportReady}
-                  >
-                    {reportSending ? (
-                      <>
-                        <RefreshCw className="h-4 w-4 animate-spin" />
-                        Mengirim Report...
-                      </>
-                    ) : (
-                      <>
-                        <Send className="h-4 w-4" />
-                        Kirim Report ke Admin
-                      </>
-                    )}
-                  </button>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="flex items-center justify-between rounded-xl bg-brand-50 px-4 py-3">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-brand-50 px-4 py-3">
             <div className="flex items-center gap-2 text-sm text-brand-700">
               <CheckCircle2 className="h-4 w-4" />
-              {detectionValid === "no"
-                ? "Jika deteksi tidak sesuai, kirim report lalu gunakan input manual atau deteksi ulang."
+              {detections.length === 0
+                ? "Tidak ada hasil deteksi. Gunakan Input Manual atau ganti gambar."
                 : allDetectionsSelected
                   ? `${selectedDetectionCount} komponen siap ditambahkan ke RAB.`
                   : `Pilih tipe komponen untuk setiap hasil deteksi (${selectedDetectionCount}/${detections.length}).`}
             </div>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
+              {canSaveToDataset && (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  title="Kotakkan simbol pada gambar ini lalu simpan sebagai data training model milikmu"
+                  onClick={() => {
+                    setDatasetNotice(null);
+                    setDatasetDraft(detectionsToBoxes(detections));
+                  }}
+                >
+                  <Database className="h-4 w-4" />
+                  Simpan ke Dataset
+                </button>
+              )}
               <button className="btn-ghost" onClick={() => setStage("upload")}>
                 Ganti Gambar
               </button>
-              {detectionValid === "no" ? (
-                <button className="btn-secondary" onClick={() => setStage("manual")}>
-                  Input Manual
-                </button>
-              ) : (
-                <button
-                  className="btn-primary"
-                  onClick={handleConfirm}
-                  disabled={detectionValid !== "yes" || !allDetectionsSelected}
-                >
-                  <CheckCircle2 className="h-4 w-4" />
-                  Konfirmasi & Tambah
-                </button>
-              )}
+              <button className="btn-secondary" onClick={() => setStage("manual")}>
+                Input Manual
+              </button>
+              <button
+                className="btn-primary"
+                onClick={handleConfirm}
+                disabled={!allDetectionsSelected}
+              >
+                <CheckCircle2 className="h-4 w-4" />
+                Konfirmasi & Tambah
+              </button>
             </div>
           </div>
         </div>
       )}
     </Modal>
+
+    <DatasetAnnotator
+      open={datasetDraft !== null}
+      onClose={() => setDatasetDraft(null)}
+      title="Simpan ke Dataset"
+      subtitle={detections.length === 0
+        ? "Tidak ada simbol terdeteksi. Kotakkan sendiri semua simbol pada gambar ini."
+        : "Perbaiki kotak hasil deteksi sampai semua simbol tertandai dengan benar."}
+      imageSrc={canSaveToDataset ? imagePreview ?? undefined : undefined}
+      initialBoxes={datasetDraft?.boxes ?? []}
+      skippedCount={datasetDraft?.skipped ?? 0}
+      onSave={async ({ boxes, width, height }) => {
+        const image = imagePreview ? await imageToBlob(imagePreview) : null;
+        if (!image) throw new Error("Gambar tidak bisa diambil. Coba unggah ulang gambarnya.");
+        await createDatasetItem({ image, width, height, boxes, projectName, floorName, roomName });
+        setDatasetDraft(null);
+        setDatasetNotice(`Tersimpan ke dataset (${boxes.length} kotak). Kelola di menu Dataset.`);
+      }}
+    />
+    </>
   );
 }
 

@@ -6,7 +6,6 @@ interface AuthContextValue {
   user: User | null;
   session: Session | null;
   loading: boolean;
-  isAdmin: boolean;
   signIn: (email: string, password: string, captchaToken?: string) => Promise<{ error: string | null }>;
   signUp: (email: string, password: string) => Promise<{ error: string | null }>;
   isEmailRegistered: (email: string) => Promise<boolean | null>;
@@ -24,7 +23,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [loading, setLoading] = useState(true);
-  const [isAdmin, setIsAdmin] = useState(false);
 
   useEffect(() => {
     // Initialize session from storage
@@ -59,30 +57,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     return () => listener?.subscription.unsubscribe();
   }, []);
-
-  useEffect(() => {
-    let active = true;
-
-    if (!user) {
-      setIsAdmin(false);
-      return () => {
-        active = false;
-      };
-    }
-
-    const loadAdminRole = async () => {
-      const { data, error } = await supabase.rpc('is_admin_actor');
-      if (active) {
-        setIsAdmin(!error && data === true);
-      }
-    };
-
-    void loadAdminRole();
-
-    return () => {
-      active = false;
-    };
-  }, [user]);
 
   const signIn = useCallback(async (email: string, password: string, captchaToken?: string) => {
     const { error } = await supabase.auth.signInWithPassword({
@@ -154,11 +128,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
     setSession(null);
     setUser(null);
-    setIsAdmin(false);
   }, []);
 
   return (
-    <AuthContext.Provider value={{ user, session, loading, isAdmin, signIn, signUp, isEmailRegistered, sendSignUpCode, verifySignUpCode, sendPasswordResetCode, resetPasswordWithCode, signInWithGoogle, signOut }}>
+    <AuthContext.Provider value={{ user, session, loading, signIn, signUp, isEmailRegistered, sendSignUpCode, verifySignUpCode, sendPasswordResetCode, resetPasswordWithCode, signInWithGoogle, signOut }}>
       {children}
     </AuthContext.Provider>
   );

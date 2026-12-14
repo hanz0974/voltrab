@@ -1,12 +1,13 @@
 """
 Entry point aplikasi FastAPI untuk VoltRAB.
 Menyediakan:
-- Deteksi komponen SLD dengan YOLOv8
+- Deteksi komponen SLD dengan YOLOv8 (model bawaan + model milik user)
+- Validasi model ONNX milik user
 """
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import CORS_ORIGINS
-from app.routers import detection, reports
+from app.routers import detection, models, training
 
 import os as _os
 _DOCS_ON = _os.getenv("ENABLE_API_DOCS", "false").lower() == "true"
@@ -28,7 +29,8 @@ app.add_middleware(
 )
 
 app.include_router(detection.router)
-app.include_router(reports.router)
+app.include_router(models.router)
+app.include_router(training.router)
 
 
 @app.on_event("startup")

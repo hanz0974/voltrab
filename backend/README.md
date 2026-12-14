@@ -21,8 +21,9 @@ backend/
 │   ├── models/
 │   │   └── schemas.py       # Pydantic models
 │   └── routers/
-│       ├── detection.py     # /detect (YOLOv8)
-│       └── reports.py       # /reports (administrasi laporan)
+│       ├── detection.py     # /detect (YOLOv8, ONNX)
+│       ├── models.py        # /models (model YOLO per pengguna)
+│       └── training.py      # /training (dataset & training via Colab)
 ├── uploads/                 # Folder upload gambar (sementara)
 ├── requirements.txt
 └── .env

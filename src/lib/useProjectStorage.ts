@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { supabase } from './supabase';
 import type { ProjectState, Floor, StepId } from '../types';
+import { externalizeFloorImages } from './projectImages';
 
 export interface SavedProject {
   id: string;
@@ -40,8 +41,55 @@ export interface SaveRabParams {
 
 export type ProjectSaveStatus = 'idle' | 'saving' | 'saved' | 'error';
 
-function mergeLatestProjects(projects: SavedProject[]): SavedProject[] {
-  const latestByName = new Map<string, SavedProject>();
+/**
+ * Ringkasan proyek untuk daftar, dashboard, dan panel samping.
+ * Isi lengkap (lantai, ruangan, hasil deteksi, gambar denah) tidak ikut diambil;
+ * isi lengkap baru dimuat saat proyek dibuka melalui fetchAndRestoreProject.
+ */
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  updated_at: string;
+  created_at: string;
+  client: string | null;
+  location: string | null;
+  step: StepId | null;
+  completed: StepId[] | null;
+  grand_total: number;
+  total_items: number;
+}
+
+// Kolom grand_total dan total_items diisi trigger sync_user_project_summary di basis data.
+const PROJECT_SUMMARY_SELECT = [
+  'id',
+  'name',
+  'updated_at',
+  'created_at',
+  'grand_total',
+  'total_items',
+  'client:project_data->project->>client',
+  'location:project_data->project->>location',
+  'step:project_data->>step',
+  'completed:project_data->completed',
+].join(', ');
+
+function toProjectSummary(row: Record<string, unknown>): ProjectSummary {
+  return {
+    id: String(row.id),
+    name: typeof row.name === 'string' ? row.name : '',
+    updated_at: String(row.updated_at ?? ''),
+    created_at: String(row.created_at ?? ''),
+    client: typeof row.client === 'string' ? row.client : null,
+    location: typeof row.location === 'string' ? row.location : null,
+    step: typeof row.step === 'string' ? (row.step as StepId) : null,
+    completed: Array.isArray(row.completed) ? (row.completed as StepId[]) : null,
+    grand_total: Number(row.grand_total ?? 0),
+    total_items: Number(row.total_items ?? 0),
+  };
+}
+
+function mergeLatestProjects(projects: ProjectSummary[]): ProjectSummary[] {
+  const latestByName = new Map<string, ProjectSummary>();
 
   for (const project of projects) {
     const normalizedName = (project.name || 'Project Tanpa Nama').trim().toLowerCase();
@@ -76,14 +124,20 @@ function mergeLatestProjects(projects: SavedProject[]): SavedProject[] {
 }
 
 export function useProjectStorage(userId: string | undefined) {
-  const [savedProjects, setSavedProjects] = useState<SavedProject[]>([]);
+  const [savedProjects, setSavedProjects] = useState<ProjectSummary[]>([]);
   const [currentProjectId, setCurrentProjectId] = useState<string | null>(null);
   const [loadingProjects, setLoadingProjects] = useState(false);
+  // Akun yang daftar proyeknya sudah selesai dimuat minimal sekali; sebelum itu dianggap masih memuat.
+  const [loadedForUserId, setLoadedForUserId] = useState<string | null>(null);
+  const [projectsError, setProjectsError] = useState<string | null>(null);
   const [saveStatus, setSaveStatus] = useState<ProjectSaveStatus>('idle');
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSave = useRef<{ data: ProjectData; projectId: string | null } | null>(null);
   const currentProjectIdRef = useRef<string | null>(null);
   const projectCreationInFlight = useRef<Promise<string | null> | null>(null);
+  // Penyimpanan dijalankan berurutan agar simpanan lama (mis. yang masih mengunggah gambar)
+  // tidak menimpa simpanan yang lebih baru.
+  const saveChain = useRef<Promise<unknown>>(Promise.resolve());
 
   useEffect(() => {
     currentProjectIdRef.current = currentProjectId;
@@ -94,17 +148,22 @@ export function useProjectStorage(userId: string | undefined) {
     setLoadingProjects(true);
     const { data, error } = await supabase
       .from('user_projects')
-      .select('id, name, project_data, updated_at, created_at')
+      .select(PROJECT_SUMMARY_SELECT)
       .eq('user_id', userId)
       .order('updated_at', { ascending: false });
 
     if (!error && data) {
-      const dedupedProjects = mergeLatestProjects(data as unknown as SavedProject[]);
+      const dedupedProjects = mergeLatestProjects(
+        (data as unknown as Record<string, unknown>[]).map(toProjectSummary),
+      );
       setSavedProjects(dedupedProjects);
-      if (dedupedProjects.length > 0) {
-        setCurrentProjectId((current) => current ?? dedupedProjects[0].id);
-      }
+      setProjectsError(null);
+      // Proyek aktif hanya ditentukan saat proyek dibuka atau dibuat, bukan otomatis
+      // dari proyek terbaru, agar isi editor tidak tersimpan ke proyek yang salah.
+    } else if (error) {
+      setProjectsError('Daftar proyek gagal dimuat. Periksa koneksi lalu muat ulang halaman.');
     }
+    setLoadedForUserId(userId);
     setLoadingProjects(false);
   }, [userId]);
 
@@ -117,21 +176,29 @@ export function useProjectStorage(userId: string | undefined) {
     } else {
       setSavedProjects([]);
       setCurrentProjectId(null);
+      setLoadedForUserId(null);
     }
   }, [userId, loadProjects]);
 
-  const saveProject = useCallback(async (data: ProjectData, projectId: string | null) => {
+  const saveProjectNow = useCallback(async (
+    data: ProjectData,
+    projectId: string | null,
+    options: { forceNew?: boolean } = {},
+  ) => {
     if (!userId) return null;
 
     setSaveStatus('saving');
 
     const name = data.project.name || 'Project Tanpa Nama';
-    const payload = data as unknown as Record<string, unknown>;
-    let effectiveProjectId = projectId ?? currentProjectIdRef.current;
+    // Gambar denah base64 diunggah ke Storage dulu; data proyek hanya menyimpan referensinya.
+    const floors = await externalizeFloorImages(data.floors ?? [], userId);
+    const payload = (floors === data.floors ? data : { ...data, floors }) as unknown as Record<string, unknown>;
+    // forceNew: selalu INSERT baris baru (tombol Proyek Baru), tidak pernah menimpa proyek lain.
+    let effectiveProjectId = options.forceNew ? null : projectId ?? currentProjectIdRef.current;
 
     // Ketikan berikutnya dapat masuk saat INSERT pertama masih berlangsung.
     // Tunggu hasil INSERT tersebut agar penyimpanan selanjutnya menjadi UPDATE.
-    if (!effectiveProjectId && projectCreationInFlight.current) {
+    if (!options.forceNew && !effectiveProjectId && projectCreationInFlight.current) {
       effectiveProjectId = await projectCreationInFlight.current;
     }
 
@@ -141,17 +208,17 @@ export function useProjectStorage(userId: string | undefined) {
         .update({ project_data: payload, name, updated_at: new Date().toISOString() })
         .eq('id', effectiveProjectId)
         .eq('user_id', userId)
-        .select('id, name, project_data, updated_at, created_at')
+        .select(PROJECT_SUMMARY_SELECT)
         .maybeSingle();
 
       if (!error && updated) {
-        const saved = updated as unknown as SavedProject;
+        const saved = toProjectSummary(updated as unknown as Record<string, unknown>);
         setSavedProjects((previous) => mergeLatestProjects([
           saved,
           ...previous.filter((item) => item.id !== saved.id),
         ]));
         setSaveStatus('saved');
-        return updated.id;
+        return saved.id;
       }
 
       setSaveStatus('error');
@@ -162,11 +229,11 @@ export function useProjectStorage(userId: string | undefined) {
       const { data: inserted, error } = await supabase
         .from('user_projects')
         .insert({ user_id: userId, project_data: payload, name })
-        .select('id, name, project_data, updated_at, created_at')
+        .select(PROJECT_SUMMARY_SELECT)
         .maybeSingle();
 
       if (!error && inserted) {
-        const saved = inserted as unknown as SavedProject;
+        const saved = toProjectSummary(inserted as unknown as Record<string, unknown>);
         currentProjectIdRef.current = saved.id;
         setCurrentProjectId(saved.id);
         setSavedProjects((previous) => mergeLatestProjects([saved, ...previous]));
@@ -187,6 +254,16 @@ export function useProjectStorage(userId: string | undefined) {
       }
     }
   }, [userId]);
+
+  const saveProject = useCallback((
+    data: ProjectData,
+    projectId: string | null,
+    options: { forceNew?: boolean } = {},
+  ): Promise<string | null> => {
+    const run = saveChain.current.then(() => saveProjectNow(data, projectId, options));
+    saveChain.current = run.catch(() => null);
+    return run;
+  }, [saveProjectNow]);
 
   const debouncedSave = useCallback((data: ProjectData, projectId: string | null) => {
     if (saveTimer.current) clearTimeout(saveTimer.current);
@@ -247,6 +324,11 @@ export function useProjectStorage(userId: string | undefined) {
     setCurrentProjectId(projectId);
   }, []);
 
+  const clearCurrentProject = useCallback(() => {
+    currentProjectIdRef.current = null;
+    setCurrentProjectId(null);
+  }, []);
+
   const fetchAndRestoreProject = useCallback(
     async (projectId: string) => {
       const { data, error } = await supabase
@@ -270,7 +352,7 @@ export function useProjectStorage(userId: string | undefined) {
 
       const reportData = {
         project: params.project,
-        floors: params.floors,
+        floors: await externalizeFloorImages(params.floors, userId),
       };
 
       const { error } = await supabase.from('rab_reports').insert({
@@ -294,7 +376,8 @@ export function useProjectStorage(userId: string | undefined) {
   return {
     savedProjects,
     currentProjectId,
-    loadingProjects,
+    loadingProjects: loadingProjects || (Boolean(userId) && loadedForUserId !== userId),
+    projectsError,
     saveStatus,
     loadProjects,
     saveProject,
@@ -302,6 +385,7 @@ export function useProjectStorage(userId: string | undefined) {
     flushPendingSave,
     deleteProject,
     selectProject,
+    clearCurrentProject,
     saveRabReport,
     fetchAndRestoreProject,
   };

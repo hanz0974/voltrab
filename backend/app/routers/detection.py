@@ -1,13 +1,19 @@
 """
 Router deteksi simbol pada gambar denah menggunakan model ONNX (OpenCV).
-Menerima upload gambar, menjalankan inferensi, dan mengembalikan hasil deteksi.
+Menerima upload gambar, menjalankan inferensi dengan model bawaan + model aktif milik user,
+menggabungkan hasilnya, lalu mengembalikan hasil deteksi.
 """
+import ctypes
+import gc
 import os
+import re
 import uuid
 import base64
 import ast
 import threading
 import tempfile
+from collections import OrderedDict
+from dataclasses import dataclass, field
 import cv2
 import numpy as np
 from PIL import Image as _PILImage
@@ -24,7 +30,9 @@ router = APIRouter(prefix="/detect", tags=["detection"])
 # --- DAFTAR KELAS ---
 # Nama kelas utama dibaca dari metadata ONNX (_read_onnx_class_names).
 # Daftar ini hanya cadangan bila metadata tidak tersedia, dengan urutan sesuai model 4 kelas penelitian.
+# Daftar ini juga menjadi 4 kelas standar tujuan pemetaan kelas model milik user.
 CLASSES = ['saklar ganda', 'saklar tunggal', 'stop kontak', 'titik lampu']
+STANDARD_LABELS = CLASSES
 
 # Pemasangan objek dengan komponen katalog dilakukan pengguna pada tahap koreksi di frontend,
 # karena id katalog berbeda pada setiap pengguna. Karena itu tidak ada pemetaan id baku per kelas.
@@ -40,14 +48,42 @@ CONF_THRESHOLD = 0.50
 IOU_THRESHOLD = 0.40
 DEFAULT_INPUT_SIZE = (640, 640)  # (tinggi, lebar) bila ukuran input tidak terbaca dari ONNX
 
-# Lazy-load model OpenCV
-_yolo_net = None
-_model_lock = threading.Lock()
-_cached_model_id = None
-_cached_model_updated_at = None
-_cached_model_path = None
-_cached_model_classes = None
-_cached_input_size = DEFAULT_INPUT_SIZE
+USER_MODEL_DISK_CACHE = 20     # file model user yang disimpan di disk agar tidak diunduh ulang
+USER_SESSION_LIMIT = 3         # sesi onnxruntime model user yang disimpan di memori (+-70-120 MB per sesi saat diam)
+MAX_MODEL_BYTES = 150 * 1024 * 1024
+
+# Memori: YOLOv8s 1024 di OpenCV memakai +-390 MB selama hidup, sedangkan container dibatasi 1 GB.
+# Model bawaan disimpan di memori (OpenCV, sama seperti sebelumnya). Model user disimpan di memori sebagai
+# sesi onnxruntime tanpa memory arena (+-70-120 MB saat diam, diukur pada YOLOv8s 1024), maksimal
+# USER_SESSION_LIMIT sesi (LRU). Inferensi model user tetap dijalankan satu per satu.
+_user_inference_lock = threading.Semaphore(1)
+
+
+class ModelDownloadError(RuntimeError):
+    pass
+
+
+@dataclass
+class LoadedModel:
+    """Satu model ONNX beserta informasinya. Model bawaan punya `net` OpenCV yang disimpan di memori;
+    model user `net`-nya kosong dan dimuat onnxruntime hanya saat dipakai."""
+    id: str
+    name: str
+    is_system: bool
+    updated_at_key: str | None
+    net: object | None
+    classes: list[str]
+    input_size: tuple[int, int]
+    path: str
+    session: object | None = None
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+# Cache: model bawaan (OpenCV) selalu di memori; model user hanya info + file di disk (LRU)
+_cache_lock = threading.Lock()
+_system_model: LoadedModel | None = None
+_user_models: "OrderedDict[str, LoadedModel]" = OrderedDict()
+_load_locks: dict[str, threading.Lock] = {}
 
 
 def _read_onnx_input_size(model_path: str) -> tuple[int, int]:
@@ -98,11 +134,32 @@ def _read_onnx_class_names(model_path: str) -> list[str] | None:
         return None
     return None
 
+
+def normalize_label(value: str) -> str:
+    """Samakan penulisan nama kelas: huruf kecil, spasi/garis bawah/strip jadi satu spasi."""
+    return re.sub(r"[\s_\-]+", " ", str(value)).strip().lower()
+
+
+def auto_standard_label(class_name: str) -> str | None:
+    """Kelas yang namanya sama dengan salah satu dari 4 kelas standar dipetakan otomatis."""
+    normalized = normalize_label(class_name)
+    return normalized if normalized in STANDARD_LABELS else None
+
+
+def _updated_at_key(row: dict) -> str | None:
+    """Penanda versi berkas model di cache. Model user memakai path berkasnya (setiap unggahan punya path baru),
+    sehingga mengaktifkan/menonaktifkan model (yang mengubah updated_at) tidak memicu unduh ulang."""
+    if not row.get("is_system") and row.get("file_path"):
+        return f"file:{row['file_path']}"
+    updated_at = row.get("updated_at")
+    return updated_at.isoformat() if updated_at else None
+
+
 def _get_active_model_row() -> dict | None:
-    """Ambil metadata model aktif dari tabel yolo_models."""
+    """Cadangan lama: model dengan is_active, dipakai bila belum ada model bawaan (is_system)."""
     try:
         return execute_query(
-            """SELECT id, file_path, updated_at, is_active
+            """SELECT id, name, file_path, updated_at, is_active
                FROM yolo_models
                ORDER BY is_active DESC, updated_at DESC NULLS LAST, created_at DESC
                LIMIT 1""",
@@ -113,10 +170,67 @@ def _get_active_model_row() -> dict | None:
         return None
 
 
-def _download_model_from_storage(file_path: str, model_id: str) -> str:
+def _get_system_row() -> dict | None:
+    row = execute_query(
+        """SELECT id, name, file_path, updated_at, is_system
+             FROM yolo_models
+            WHERE is_system AND status = 'ready' AND file_path IS NOT NULL
+            LIMIT 1""",
+        fetch="one",
+    )
+    if row:
+        return row
+    fallback = _get_active_model_row()
+    if fallback and fallback.get("file_path"):
+        return {**fallback, "is_system": True}
+    return None
+
+
+def _get_user_active_row(user_id: str | None) -> dict | None:
+    """Model milik user yang sedang aktif (hanya satu); None bila user memakai model bawaan."""
+    if not user_id:
+        return None
+    return execute_query(
+        """SELECT id, name, file_path, updated_at, is_system
+             FROM yolo_models
+            WHERE owner_id = %s AND is_enabled AND NOT is_system
+              AND status = 'ready' AND file_path IS NOT NULL
+            ORDER BY updated_at DESC NULLS LAST, created_at DESC
+            LIMIT 1""",
+        (user_id,),
+        fetch="one",
+    )
+
+
+def _get_model_rows(user_id: str | None) -> list[dict]:
+    """Model yang dipakai deteksi: satu model saja. Model milik user yang aktif menggantikan model bawaan;
+    bila user tidak mengaktifkan model apa pun, model bawaan yang dipakai."""
+    user_row = _get_user_active_row(user_id)
+    if user_row:
+        return [user_row]
+    system_row = _get_system_row()
+    return [system_row] if system_row else []
+
+
+def _get_class_maps(model_ids: list[str]) -> dict[str, dict[str, str | None]]:
+    """Pemetaan kelas yang diatur user: {model_id: {nama_kelas: kelas_standar atau None (abaikan)}}."""
+    if not model_ids:
+        return {}
+    rows = execute_query(
+        "SELECT model_id, class_name, standard_label FROM model_class_map WHERE model_id = ANY(%s::uuid[])",
+        (model_ids,),
+        fetch="all",
+    ) or []
+    maps: dict[str, dict[str, str | None]] = {}
+    for row in rows:
+        maps.setdefault(str(row["model_id"]), {})[row["class_name"]] = row.get("standard_label")
+    return maps
+
+
+def _download_model_from_storage(file_path: str, dest_path: str, max_bytes: int | None = None) -> str:
     """Unduh file ONNX private dari Supabase Storage menggunakan service role key."""
     if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
-        raise RuntimeError("SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY belum dikonfigurasi")
+        raise ModelDownloadError("SUPABASE_URL/SUPABASE_SERVICE_ROLE_KEY belum dikonfigurasi")
 
     object_path = file_path.lstrip("/")
     download_url = f"{SUPABASE_URL}/storage/v1/object/{MODEL_BUCKET}/{object_path}"
@@ -125,110 +239,239 @@ def _download_model_from_storage(file_path: str, model_id: str) -> str:
         "apikey": SUPABASE_SERVICE_ROLE_KEY,
     }
 
-    res = requests.get(download_url, headers=headers, timeout=60)
-    if res.status_code != 200:
-        raise RuntimeError(f"Gagal download model dari storage ({res.status_code})")
-
-    local_path = os.path.join(MODEL_CACHE_DIR, f"{model_id}.onnx")
-    with open(local_path, "wb") as f:
-        f.write(res.content)
-    return local_path
-
-
-def get_onnx_model(force_reload: bool = False):
-    """Load model ONNX aktif dari Supabase Storage berdasarkan database."""
-    global _yolo_net, _cached_model_id, _cached_model_updated_at, _cached_model_path, _cached_model_classes, _cached_input_size
-
-    with _model_lock:
-        if not SUPABASE_URL or not SUPABASE_SERVICE_ROLE_KEY:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Konfigurasi Supabase belum tersedia. Model hanya bisa diambil dari Supabase.",
-            )
-
-        row = _get_active_model_row()
-        if not row:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Belum ada model di Supabase. Silakan upload model ONNX terlebih dahulu.",
-            )
-
-        if not row.get("file_path"):
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Model di Supabase belum punya file_path yang valid.",
-            )
-
-        if not row.get("is_active"):
-            print("[MODEL WARNING] Tidak ada model aktif; memakai model terbaru yang tersedia di Supabase.")
-
-        model_id = str(row["id"])
-        updated_at = row.get("updated_at")
-        updated_at_key = updated_at.isoformat() if updated_at else None
-        should_reload = (
-            force_reload
-            or _yolo_net is None
-            or _cached_model_id != model_id
-            or _cached_model_updated_at != updated_at_key
-        )
-
-        if not should_reload:
-            return _yolo_net
-
+    with requests.get(download_url, headers=headers, timeout=60, stream=True) as res:
+        if res.status_code != 200:
+            raise ModelDownloadError(f"Gagal download model dari storage ({res.status_code})")
+        total = 0
+        tmp_path = f"{dest_path}.part"
         try:
-            local_model_path = _download_model_from_storage(row["file_path"], model_id)
-            print(f"[INFO] Memuat model ONNX aktif dari Supabase: {row['file_path']}")
-            new_net = cv2.dnn.readNetFromONNX(local_model_path)
-            model_classes = _read_onnx_class_names(local_model_path)
-            input_size = _read_onnx_input_size(local_model_path)
-            print(f"[INFO] Ukuran input model: {input_size[1]}x{input_size[0]}")
+            with open(tmp_path, "wb") as f:
+                for chunk in res.iter_content(chunk_size=1024 * 1024):
+                    total += len(chunk)
+                    if max_bytes is not None and total > max_bytes:
+                        raise ModelDownloadError(f"Ukuran file melebihi {max_bytes // (1024 * 1024)} MB")
+                    f.write(chunk)
+            os.replace(tmp_path, dest_path)
+        finally:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+    return dest_path
 
-            old_path = _cached_model_path
-            _yolo_net = new_net
-            _cached_model_id = model_id
-            _cached_model_updated_at = updated_at_key
-            _cached_model_path = local_model_path
-            _cached_model_classes = model_classes
-            _cached_input_size = input_size
 
-            if old_path and old_path != local_model_path and os.path.exists(old_path):
-                try:
-                    os.remove(old_path)
-                except OSError:
-                    pass
-        except Exception as e:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=f"Gagal memuat model aktif dari Supabase: {e}",
-            )
+def _ort_session(path: str) -> ort.InferenceSession:
+    """Sesi onnxruntime hemat memori: tanpa memory arena, agar memori kembali setelah sesi dilepas."""
+    options = ort.SessionOptions()
+    options.enable_cpu_mem_arena = False
+    options.enable_mem_pattern = False
+    return ort.InferenceSession(path, options, providers=["CPUExecutionProvider"])
 
-        return _yolo_net
+
+def release_memory() -> None:
+    """Kembalikan memori yang sudah dilepas Python/onnxruntime ke sistem operasi."""
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except (OSError, AttributeError):
+        pass
+
+
+def _parse_class_names(raw_names: str | None) -> list[str] | None:
+    if not raw_names:
+        return None
+    try:
+        parsed = ast.literal_eval(raw_names)
+    except (ValueError, SyntaxError):
+        return None
+    if isinstance(parsed, dict):
+        try:
+            return [str(parsed[key]) for key in sorted(parsed, key=lambda value: int(value))] or None
+        except (TypeError, ValueError):
+            return None
+    if isinstance(parsed, list):
+        return [str(value) for value in parsed] or None
+    return None
+
+
+def read_onnx_info(path: str) -> tuple[list[str] | None, tuple[int, int]]:
+    """Nama kelas dan ukuran input dari satu sesi onnxruntime (untuk model user)."""
+    session = _ort_session(path)
+    try:
+        names = _parse_class_names(session.get_modelmeta().custom_metadata_map.get("names"))
+        try:
+            shape = session.get_inputs()[0].shape
+            size = (int(shape[2]), int(shape[3]))
+        except (TypeError, ValueError, IndexError):
+            size = DEFAULT_INPUT_SIZE
+        return names, size
+    finally:
+        del session
+        release_memory()
+
+
+def _remove_file(path: str | None) -> None:
+    if path and os.path.exists(path):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def load_model_file(path: str, row: dict) -> LoadedModel:
+    """Model bawaan: muat dengan OpenCV, sama seperti backend sebelumnya.
+    Model user: hanya baca info (kelas, ukuran input); modelnya dimuat saat deteksi."""
+    if not row.get("is_system"):
+        names, size = read_onnx_info(path)
+        return LoadedModel(
+            id=str(row["id"]),
+            name=str(row.get("name") or "Model"),
+            is_system=False,
+            updated_at_key=_updated_at_key(row),
+            net=None,
+            classes=names or CLASSES,
+            input_size=size,
+            path=path,
+            session=_ort_session(path),
+        )
+    net = cv2.dnn.readNetFromONNX(path)
+    return LoadedModel(
+        id=str(row["id"]),
+        name=str(row.get("name") or "Model"),
+        is_system=bool(row.get("is_system")),
+        updated_at_key=_updated_at_key(row),
+        net=net,
+        classes=_read_onnx_class_names(path) or CLASSES,
+        input_size=_read_onnx_input_size(path),
+        path=path,
+    )
+
+
+def _cached(row: dict) -> LoadedModel | None:
+    key = str(row["id"])
+    if row.get("is_system"):
+        model = _system_model if _system_model and _system_model.id == key else None
+    else:
+        model = _user_models.get(key)
+    if model and model.updated_at_key == _updated_at_key(row) and os.path.exists(model.path):
+        if not row.get("is_system"):
+            _user_models.move_to_end(key)
+        return model
+    return None
+
+
+def get_model(row: dict) -> LoadedModel:
+    """Ambil model dari cache, atau unduh dan muat bila belum ada / sudah berubah."""
+    global _system_model
+    key = str(row["id"])
+    with _cache_lock:
+        model = _cached(row)
+        if model:
+            return model
+        load_lock = _load_locks.setdefault(key, threading.Lock())
+
+    with load_lock:
+        with _cache_lock:
+            model = _cached(row)
+            if model:
+                return model
+        path = os.path.join(MODEL_CACHE_DIR, f"{key}.onnx")
+        _download_model_from_storage(row["file_path"], path, MAX_MODEL_BYTES)
+        print(f"[INFO] Memuat model ONNX dari Supabase: {row['file_path']}")
+        model = load_model_file(path, row)
+        print(f"[INFO] Ukuran input model {model.name}: {model.input_size[1]}x{model.input_size[0]}")
+        with _cache_lock:
+            if model.is_system:
+                old = _system_model
+                _system_model = model
+                if old and old.path != model.path:
+                    _remove_file(old.path)
+            else:
+                _user_models[key] = model
+                _user_models.move_to_end(key)
+                while len(_user_models) > USER_MODEL_DISK_CACHE:
+                    _, evicted = _user_models.popitem(last=False)
+                    _remove_file(evicted.path)
+                _trim_user_sessions()
+        return model
+
+
+def _trim_user_sessions() -> None:
+    """Simpan paling banyak USER_SESSION_LIMIT sesi model user di memori (yang terakhir dipakai).
+    Dipanggil dengan _cache_lock terkunci."""
+    with_session = [m for m in _user_models.values() if m.session is not None]
+    excess = len(with_session) - USER_SESSION_LIMIT
+    if excess > 0:
+        for model in with_session[:excess]:
+            model.session = None
+        release_memory()
+
+
+def load_into_memory(row: dict) -> LoadedModel:
+    """Pastikan model (bawaan atau milik user) sudah ada di memori server, siap dipakai deteksi."""
+    model = get_model(row)
+    if not model.is_system and model.session is None:
+        with _user_inference_lock:
+            if model.session is None:
+                model.session = _ort_session(model.path)
+        with _cache_lock:
+            if str(row["id"]) in _user_models:
+                _user_models.move_to_end(str(row["id"]))
+            _trim_user_sessions()
+    return model
 
 
 def preload_active_model():
-    """Dipanggil saat startup agar request pertama tidak memuat model dari nol."""
+    """Dipanggil saat startup: muat model bawaan dan model user yang sedang aktif ke memori,
+    agar request pertama tidak memuat model dari nol."""
     try:
-        get_onnx_model(force_reload=True)
-    except HTTPException as exc:
-        print(f"[MODEL WARNING] Preload model dilewati: {exc.detail}")
+        row = _get_system_row()
+        if row:
+            get_model(row)
+        else:
+            print("[MODEL WARNING] Preload model dilewati: belum ada model bawaan.")
+    except Exception as exc:
+        print(f"[MODEL WARNING] Preload model dilewati: {exc}")
+    try:
+        user_rows = execute_query(
+            """SELECT id, name, file_path, updated_at, is_system
+                 FROM yolo_models
+                WHERE is_enabled AND NOT is_system AND status = 'ready' AND file_path IS NOT NULL
+                ORDER BY updated_at DESC NULLS LAST
+                LIMIT %s""",
+            (USER_SESSION_LIMIT,),
+            fetch="all",
+        ) or []
+        for user_row in reversed(user_rows):
+            load_into_memory(user_row)
+    except Exception as exc:
+        print(f"[MODEL WARNING] Preload model user dilewati: {exc}")
 
 
-def run_onnx_detection(image_path: str) -> list[dict]:
-    """Jalankan inferensi YOLOv8 OpenCV dan format bbox ke persentase (0-100)."""
-    net = get_onnx_model()
-
-    frame = cv2.imread(image_path)
-    if frame is None:
-        return []
-
-    h_img, w_img, _ = frame.shape
-    in_h, in_w = _cached_input_size
+def run_model(model: LoadedModel, frame: np.ndarray) -> list[dict]:
+    """Jalankan satu model YOLOv8 (OpenCV DNN atau ONNX Runtime) pada gambar:
+    letterbox, confidence 0,50, NMS per kelas IoU 0,40. Kotak dalam piksel gambar asli."""
+    h_img, w_img = frame.shape[:2]
+    in_h, in_w = model.input_size
 
     # Pre-processing: letterbox seperti saat pelatihan, bukan menarik gambar menjadi persegi
     canvas, scale, pad_left, pad_top = _letterbox(frame, (in_h, in_w))
     blob = cv2.dnn.blobFromImage(canvas, 1/255.0, (in_w, in_h), swapRB=True, crop=False)
-    net.setInput(blob)
-    outputs = net.forward()
+    if model.net is not None:
+        with model.lock:  # net OpenCV tidak aman dipakai dua request bersamaan
+            model.net.setInput(blob)
+            outputs = model.net.forward()
+    else:
+        # Model user: sesi onnxruntime disimpan di memori; inferensi satu per satu,
+        # memori kerja inferensi dikembalikan ke sistem setelah selesai
+        with _user_inference_lock:
+            session = model.session
+            if session is None:
+                session = _ort_session(model.path)
+                model.session = session
+            try:
+                outputs = session.run(None, {session.get_inputs()[0].name: blob})[0]
+            finally:
+                del session
+                release_memory()
 
     # Post-processing
     predictions = np.squeeze(outputs).T
@@ -257,9 +500,7 @@ def run_onnx_detection(image_path: str) -> list[dict]:
             confidences.append(float(confidence))
             class_ids.append(class_id)
 
-    # NMS per-kelas (sinkron audit_validasi_saklar.py, bukan agnostik)
-    # Backend lama agnostik sehingga ST/SG berdempetan saling suppress;
-    # audit lokal loop per kelas dengan IoU 0.40.
+    # NMS per kelas (bukan agnostik kelas) dengan ambang IoU 0,40
     keep_indices: list[int] = []
     if boxes:
         for cls in set(class_ids):
@@ -271,36 +512,120 @@ def run_onnx_detection(image_path: str) -> list[dict]:
                 for k in nms.flatten():
                     keep_indices.append(cls_idx[int(k)])
         keep_indices.sort(key=lambda i: confidences[i], reverse=True)
+
+    results = []
+    for index in keep_indices:
+        c_id = class_ids[index]
+        label = model.classes[c_id] if c_id < len(model.classes) else f"Unknown-{c_id}"
+        results.append({"label": label, "confidence": confidences[index], "box": boxes[index]})
+    return results
+
+
+def map_label(model: LoadedModel, raw_label: str, class_map: dict[str, str | None]) -> str | None:
+    """Ubah label model ke kelas standar. None = kelas diabaikan user.
+    Model bawaan tidak diubah agar hasilnya sama persis dengan sebelumnya."""
+    if model.is_system:
+        return raw_label
+    if raw_label in class_map:
+        return class_map[raw_label]
+    return auto_standard_label(raw_label) or raw_label
+
+
+def merge_across_models(items: list[dict]) -> list[dict]:
+    """Gabungkan hasil beberapa model: NMS per kelas (nama dinormalkan) dengan IoU 0,40,
+    sehingga objek yang ditemukan beberapa model hanya muncul sekali (confidence tertinggi)."""
+    groups: dict[str, list[int]] = {}
+    for i, item in enumerate(items):
+        groups.setdefault(normalize_label(item["label"]), []).append(i)
+    keep: list[int] = []
+    for idx in groups.values():
+        nms = cv2.dnn.NMSBoxes([items[i]["box"] for i in idx], [items[i]["confidence"] for i in idx], CONF_THRESHOLD, IOU_THRESHOLD)
+        if len(nms) > 0:
+            keep.extend(idx[int(k)] for k in np.array(nms).flatten())
+    keep.sort(key=lambda i: items[i]["confidence"], reverse=True)
+    return [items[i] for i in keep]
+
+
+def run_detection(image_path: str, user_id: str | None) -> tuple[list[dict], list[dict], list[str]]:
+    """Jalankan model aktif pengguna (atau model bawaan), lalu format bbox ke persentase (0-100).
+    Mengembalikan (deteksi, model yang dipakai, peringatan)."""
+    rows = _get_model_rows(user_id)
+    if not rows:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Belum ada model di Supabase. Silakan upload model ONNX terlebih dahulu.",
+        )
+
+    frame = cv2.imread(image_path)
+    if frame is None:
+        return [], [], []
+    h_img, w_img = frame.shape[:2]
+
+    class_maps = _get_class_maps([str(row["id"]) for row in rows if not row.get("is_system")])
+    items: list[dict] = []
+    models_used: list[dict] = []
+    warnings: list[str] = []
+
+    for row in rows:
+        try:
+            model = get_model(row)
+            raw_items = run_model(model, frame)
+        except Exception as exc:
+            if row.get("is_system"):
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=f"Gagal memuat model aktif dari Supabase: {exc}",
+                )
+            # Model milik user gagal: pakai model bawaan agar deteksi tetap berjalan
+            print(f"[MODEL WARNING] Model {row.get('name')} gagal, beralih ke model bawaan: {exc}")
+            warnings.append(f"Model \"{row.get('name')}\" gagal dijalankan; deteksi memakai model bawaan.")
+            system_row = _get_system_row()
+            if not system_row:
+                raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail="Model bawaan belum tersedia.")
+            try:
+                model = get_model(system_row)
+                raw_items = run_model(model, frame)
+            except Exception as system_exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=f"Gagal memuat model aktif dari Supabase: {system_exc}",
+                )
+        class_map = class_maps.get(model.id, {})
+        for item in raw_items:
+            label = map_label(model, item["label"], class_map)
+            if label is None:
+                continue
+            items.append({**item, "label": label, "model_id": model.id, "model_name": model.name})
+        models_used.append({"id": model.id, "name": model.name, "is_system": model.is_system})
+
+    if len(models_used) > 1:
+        items = merge_across_models(items)
+
     detections = []
+    for item in items:
+        left, top, width, height = item["box"]
 
-    if len(keep_indices) > 0:
-        for index in keep_indices:
-            c_id = class_ids[index]
-            model_classes = _cached_model_classes or CLASSES
-            label = model_classes[c_id] if c_id < len(model_classes) else f"Unknown-{c_id}"
+        # --- KONVERSI PIXEL KE PERSENTASE (0 - 100%) ---
+        # Dibutuhkan agar Frontend React bisa membaca kordinat dengan benar
+        percent_x = max(0, (left / w_img) * 100)
+        percent_y = max(0, (top / h_img) * 100)
+        percent_w = min(100 - percent_x, (width / w_img) * 100)
+        percent_h = min(100 - percent_y, (height / h_img) * 100)
 
-            box = boxes[index]
-            left, top, width, height = box[0], box[1], box[2], box[3]
-            
-            # --- KONVERSI PIXEL KE PERSENTASE (0 - 100%) ---
-            # Dibutuhkan agar Frontend React bisa membaca kordinat dengan benar
-            percent_x = max(0, (left / w_img) * 100)
-            percent_y = max(0, (top / h_img) * 100)
-            percent_w = min(100 - percent_x, (width / w_img) * 100)
-            percent_h = min(100 - percent_y, (height / h_img) * 100)
+        detections.append({
+            "label": item["label"],
+            "confidence": round(item["confidence"], 3),
+            "bbox": {
+                "x": percent_x,
+                "y": percent_y,
+                "width": percent_w,
+                "height": percent_h
+            },
+            "model_id": item["model_id"],
+            "model_name": item["model_name"],
+        })
 
-            detections.append({
-                "label": label,
-                "confidence": round(confidences[index], 3),
-                "bbox": {
-                    "x": percent_x,
-                    "y": percent_y,
-                    "width": percent_w,
-                    "height": percent_h
-                }
-            })
-
-    return detections
+    return detections, models_used, warnings
 
 
 @router.post("", response_model=DetectionResponse)
@@ -309,7 +634,7 @@ async def detect_components(
     payload: dict = Depends(verify_supabase_access_token),
 ):
     """
-    Upload gambar denah dan jalankan deteksi YOLO (OpenCV).
+    Unggah gambar denah lalu jalankan deteksi YOLOv8 dengan model aktif pengguna atau model bawaan.
     """
     if not payload:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Token tidak valid")
@@ -347,28 +672,31 @@ async def detect_components(
     with open(file_path, "wb") as f:
         f.write(content)
 
-    # 1. Jalankan Deteksi ONNX
-    onnx_results = run_onnx_detection(file_path)
-
-    # 2. Iterasi Hasil Deteksi untuk Pencocokan ID Komponen
-    for det in onnx_results:
-        det["matched_component_id"] = LABEL_TO_COMPONENT.get(det["label"])
-
-    # 3. Konversi Gambar Asli ke Base64 (Untuk Response)
-    image_b64 = None
     try:
-        with open(file_path, "rb") as f:
-            image_b64 = f"data:{_safe_mime};base64,{base64.b64encode(f.read()).decode()}"
-    except Exception:
-        pass
+        # 1. Jalankan deteksi dengan satu model (model aktif pengguna atau model bawaan)
+        onnx_results, models_used, warnings = run_detection(file_path, str(payload.get("sub")))
 
-    # 4. Hapus File Sementara
-    try:
-        os.remove(file_path)
-    except OSError:
-        pass
+        # 2. Iterasi Hasil Deteksi untuk Pencocokan ID Komponen
+        for det in onnx_results:
+            det["matched_component_id"] = LABEL_TO_COMPONENT.get(det["label"])
+
+        # 3. Konversi Gambar Asli ke Base64 (Untuk Response)
+        image_b64 = None
+        try:
+            with open(file_path, "rb") as f:
+                image_b64 = f"data:{_safe_mime};base64,{base64.b64encode(f.read()).decode()}"
+        except Exception:
+            pass
+    finally:
+        # 4. Hapus File Sementara
+        try:
+            os.remove(file_path)
+        except OSError:
+            pass
 
     return DetectionResponse(
         detections=[DetectionResultItem(**d) for d in onnx_results],
         image_url=image_b64,
+        models_used=models_used,
+        warnings=warnings,
     )

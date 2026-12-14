@@ -6,6 +6,7 @@ import { formatRupiah, CATEGORY_COLORS } from '../data';
 import { CategoryBadge } from './CategoryBadge';
 import { supabase } from '../lib/supabase';
 import { getBiayaUmumKoef } from '../lib/biayaUmumSetting';
+import { downloadRabPdf } from '../lib/reportPdf';
 
 type AhspDetailType = 'A. Tenaga kerja' | 'B. Bahan' | 'C. Peralatan';
 
@@ -39,6 +40,8 @@ export function SummaryStep({ project, floors, onBack, onEditProject, onEditComp
   const [saveError, setSaveError] = useState<string | null>(null);
   const [exportState, setExportState] = useState<'idle' | 'exporting' | 'exported' | 'error'>('idle');
   const [exportError, setExportError] = useState<string | null>(null);
+  const [pdfState, setPdfState] = useState<'idle' | 'exporting' | 'error'>('idle');
+  const [pdfError, setPdfError] = useState<string | null>(null);
 
   const allParts = floors.flatMap((f) =>
     f.rooms.flatMap((r) => r.parts.map((p) => ({ ...p, floorName: f.name, roomName: r.name }))),
@@ -397,6 +400,19 @@ export function SummaryStep({ project, floors, onBack, onEditProject, onEditComp
     }
   };
 
+  const handleExportPdf = async () => {
+    if (pdfState === 'exporting') return;
+    setPdfState('exporting');
+    setPdfError(null);
+    try {
+      await downloadRabPdf({ projectName: project.name, client: project.client, location: project.location, date: project.date, floors });
+      setPdfState('idle');
+    } catch (error) {
+      setPdfState('error');
+      setPdfError(error instanceof Error ? error.message : 'File PDF gagal dibuat.');
+    }
+  };
+
   const handleSave = async () => {
     setSaveState('saving');
     setSaveError(null);
@@ -428,6 +444,10 @@ export function SummaryStep({ project, floors, onBack, onEditProject, onEditComp
           <button className="btn-secondary" onClick={() => void handleExportExcel()} disabled={exportState === 'exporting'}>
             {exportState === 'exporting' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Download className="h-4 w-4" />}
             {exportState === 'exporting' ? 'Membuat Excel...' : 'Export Excel'}
+          </button>
+          <button className="btn-secondary" onClick={() => void handleExportPdf()} disabled={pdfState === 'exporting'}>
+            {pdfState === 'exporting' ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileText className="h-4 w-4" />}
+            {pdfState === 'exporting' ? 'Membuat PDF...' : 'Export PDF'}
           </button>
           <button
             className="btn-primary"
@@ -481,6 +501,12 @@ export function SummaryStep({ project, floors, onBack, onEditProject, onEditComp
       {exportState === 'error' && exportError && (
         <div className="rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-700" role="alert">
           Gagal export Excel: {exportError}
+        </div>
+      )}
+
+      {pdfState === 'error' && pdfError && (
+        <div className="rounded-xl bg-rose-50 px-4 py-3 text-sm text-rose-700" role="alert">
+          Gagal export PDF: {pdfError}
         </div>
       )}
 
