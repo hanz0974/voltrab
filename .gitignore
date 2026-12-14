@@ -31,3 +31,8 @@ __pycache__/
 supabase/.temp/
 backend/supabase/.temp/
 backend/uploads/*
+
+# Catatan koordinasi internal (disimpan di luar repo)
+AGENTS.md
+CLAUDE.md
+kolaborasi/
